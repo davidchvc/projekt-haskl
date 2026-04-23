@@ -18,7 +18,7 @@ where
 import Control.Exception (IOException, try)
 import Data.Maybe (fromMaybe)
 import SOLTest.Types
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, executable, getPermissions)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, hPutStr)
 import System.IO.Temp (withSystemTempFile)
@@ -99,11 +99,45 @@ executeExecuteOnly interpPath test =
 
 -- | Execute a 'Combined' test case.
 --
--- FLP: Implement this function. You'll use @withTempSource@ here.
+
+-- | Nejdřív pustí parser přes 'runParser', zkontroluje exit code.
+-- Pokud není v seznamu očekávaných, vrátí 'ParseFail'.
+-- Jinak vezme stdout parseru a uloží ho do dočasného souboru pomocí 'withTempSource'. Pak spustí interpret nad tímto souborem 'runInterpreter' a výsledek vyhodnotí 'checkInterpreterResult'.
 executeCombined :: FilePath -> FilePath -> TestCaseDefinition -> IO TestCaseReport
 executeCombined parserPath interpPath test = do
-  -- ?
-  return undefined
+  (parserExit, pOut, pErr) <- runParser parserPath (tcdSourceCode test)
+  let parserCode = exitCodeToInt parserExit
+      expectedParserCodes = fromMaybe [0] (tcdExpectedParserExitCodes test)
+  if parserCode `notElem` expectedParserCodes
+    then
+      return
+        TestCaseReport
+          { tcrResult = ParseFail,
+            tcrParserExitCode = Just parserCode,
+            tcrInterpreterExitCode = Nothing,
+            tcrParserStdout = Just pOut,
+            tcrParserStderr = Just pErr,
+            tcrInterpreterStdout = Nothing,
+            tcrInterpreterStderr = Nothing,
+            tcrDiffOutput = Nothing
+          }
+    else do
+      withTempSource pOut $ \xmlTemp -> do
+        (interpExit, iOut, iErr) <- runInterpreter interpPath xmlTemp (tcdStdinFile test)
+        let interpCode = exitCodeToInt interpExit
+            expectedInterpCodes = fromMaybe [] (tcdExpectedInterpreterExitCodes test)
+        (result, diffOut) <- checkInterpreterResult interpCode expectedInterpCodes iOut (tcdExpectedStdoutFile test)
+        return
+          TestCaseReport
+            { tcrResult = result,
+              tcrParserExitCode = Just parserCode,
+              tcrInterpreterExitCode = Just interpCode,
+              tcrParserStdout = Just pOut,
+              tcrParserStderr = Just pErr,
+              tcrInterpreterStdout = Just iOut,
+              tcrInterpreterStderr = Just iErr,
+              tcrDiffOutput = diffOut
+            }
 
 -- ---------------------------------------------------------------------------
 -- Process wrappers
@@ -146,7 +180,12 @@ runDiff actualFile expectedFile = do
 -- Runs diff only when the interpreter exited with code 0 AND a @.out@ file
 -- is present.
 --
--- FLP: Implement this function.
+
+-- | Porovná 'actualCode' s 'expectedCodes'. Pokud není shoda, 'IntFail'.
+-- Jinak podle 'mOutFile': žádný soubor -> 'Passed'.
+-- Pokud soubor je a 'actualCode == 0', pošle stdout interpretu do 'runDiffOnOutput'.
+-- V opačném případě výstup nekontroluje a vrací 'Passed'.
+
 checkInterpreterResult ::
   -- | Actual interpreter exit code.
   Int ->
@@ -157,7 +196,13 @@ checkInterpreterResult ::
   -- | Path to the @.out@ file, if present.
   Maybe FilePath ->
   IO (TestResult, Maybe String)
-checkInterpreterResult actualCode expectedCodes iOut mOutFile = undefined
+checkInterpreterResult actualCode expectedCodes iOut mOutFile
+  | actualCode `notElem` expectedCodes = return (IntFail, Nothing)
+  | otherwise = case mOutFile of
+      Nothing -> return (Passed, Nothing)
+      Just outFile
+        | actualCode == 0 -> runDiffOnOutput iOut outFile
+        | otherwise -> return (Passed, Nothing) 
 
 -- | Write a string to a temporary file and pass its path to an action.
 -- The file is deleted when the action returns.
@@ -171,9 +216,22 @@ withTempSource content action =
 -- | Write the interpreter stdout to a temp file and diff it against @.out@.
 -- The file is deleted when the action returns.
 --
--- FLP: Implement this function. It will start similarly to @withTempSource@.
+
+
+-- | Vytvoří dočasný soubor 'withSystemTempFile', zapíše do něj 'iOut',
+-- a spustí 'runDiff' proti 'outFile'. Podle exit kódu diffu:
+-- 0 -> 'Passed', 1 nebo jiný -> 'DiffFail' a výstup diffu jako 'Just'.
+
 runDiffOnOutput :: String -> FilePath -> IO (TestResult, Maybe String)
-runDiffOnOutput iOut outFile = undefined
+runDiffOnOutput iOut outFile =
+  withSystemTempFile "interpreter-stdout" $ \tmpPath tmpHandle -> do
+    hPutStr tmpHandle iOut
+    hClose tmpHandle
+    (diffExit, diffOut) <- runDiff tmpPath outFile
+    case diffExit of
+      ExitSuccess -> return (Passed, Nothing) 
+      ExitFailure 1 -> return (DiffFail, Just diffOut) 
+      ExitFailure _ -> return (DiffFail, Just diffOut) 
 
 -- | Ensure an executable path is provided and the file is executable,
 -- then run an action with it.  Returns 'Left' 'CannotExecute' if the
@@ -200,16 +258,24 @@ withExecutable (Just path) action = do
 -- The IO action returns 'Nothing' if the file is usable, or 'Just'
 -- an 'UnexecutedReason' describing the problem.
 --
--- FLP: Implement this function. The following functions may come in handy:
---      @doesFileExist@, @getPermissions@, @executable@
+
+
+-- | Nejdřív zkusí zjistit, zda soubor existuje ('doesFileExist' chycen v 'try').
+-- Pokud IO výjimka nebo neexistuje -> 'CannotExecute'.
+-- Jinak získá práva ('getPermissions') a testuje 'executable' bit.
+-- Pokud není spustitelný -> 'CannotExecute', jinak 'Nothing'.
+
 checkExecutable :: FilePath -> IO (Maybe UnexecutedReason)
 checkExecutable path = do
-  result <- try (doesFileExist path) :: IO (Either IOException Bool)
-  case result of
-    Left err -> return (Just (UnexecutedReason CannotExecute (Just (show err))))
-    Right False -> undefined -- ???
-    Right True -> undefined -- ???
-  return Nothing -- this probably won't be here
+  exists <- try (doesFileExist path) :: IO (Either IOException Bool)
+  case exists of
+    Left err -> return $ Just (UnexecutedReason CannotExecute (Just (show err)))
+    Right False -> return $ Just (UnexecutedReason CannotExecute (Just "File does not exist"))
+    Right True -> do
+      perms <- getPermissions path
+      if executable perms
+        then return Nothing
+        else return $ Just (UnexecutedReason CannotExecute (Just "File is not executable"))
 
 -- | Convert 'ExitCode' to an 'Int'.
 exitCodeToInt :: ExitCode -> Int

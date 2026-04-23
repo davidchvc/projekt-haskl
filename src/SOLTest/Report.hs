@@ -56,14 +56,31 @@ buildReport discovered unexecuted mResults selected foundCount =
 --
 -- The @definitions@ list is used to look up each test's category and points.
 --
--- FLP: Implement this function. The following functions may (or may not) come in handy:
---      @Map.fromList@, @Map.foldlWithKey'@, @Map.empty@, @Map.lookup@, @Map.insertWith@,
---      @Map.map@, @Map.fromList@
+
+-- | Seskupí výsledky testů do CategoryReport per kategorie.
+-- Iteruje přes definitions pomocí foldl, pro každý test vyhledá výsledek
+-- v results přes Map.lookup. Pokud existuje, aktualizuje nebo vytvoří CategoryReport
+-- pro danou kategorii — přičte body a vloží výsledek do crTestResults.
 groupByCategory ::
   [TestCaseDefinition] ->
   Map String TestCaseReport ->
   Map String CategoryReport
-groupByCategory definitions results = undefined
+groupByCategory definitions results =
+  let foldFn acc def =
+        case Map.lookup (tcdName def) results of
+          Nothing -> acc
+          Just rep ->
+            let cat = tcdCategory def
+                pts = tcdPoints def
+                passed = case tcrResult rep of
+                  Passed -> True
+                  _ -> False
+                existing = Map.findWithDefault (CategoryReport 0 0 Map.empty) cat acc
+                newTotal = crTotalPoints existing + pts
+                newPassed = crPassedPoints existing + (if passed then pts else 0)
+                newResults = Map.insert (tcdName def) rep (crTestResults existing)
+             in Map.insert cat (CategoryReport newTotal newPassed newResults) acc
+   in foldl foldFn Map.empty definitions
 
 -- ---------------------------------------------------------------------------
 -- Statistics
@@ -71,7 +88,11 @@ groupByCategory definitions results = undefined
 
 -- | Compute the 'TestStats' from available information.
 --
--- FLP: Implement this function. You'll use @computeHistogram@ here.
+
+-- | Sestaví TestStats z dostupných hodnot.
+-- Počet úspěšných testů spočítá rozbalením mCategoryResults — sebere všechny
+-- TestCaseReport přes concatMap a filtruje ty s výsledkem Passed.
+-- Histogram deleguje na computeHistogram, v dry-run módu vrátí prázdný.
 computeStats ::
   -- | Total @.test@ files found on disk.
   Int ->
@@ -82,7 +103,24 @@ computeStats ::
   -- | Category reports (Nothing in dry-run mode).
   Maybe (Map String CategoryReport) ->
   TestStats
-computeStats foundCount loadedCount selectedCount mCategoryResults = undefined
+computeStats foundCount loadedCount selectedCount mCategoryResults =
+  let passedCount = case mCategoryResults of
+        Just catMap ->
+          let allReports = concatMap (Map.elems . crTestResults) (Map.elems catMap)
+           in length (filter (\r -> tcrResult r == Passed) allReports)
+        Nothing -> 0
+      histogram = case mCategoryResults of
+        Just catMap -> computeHistogram catMap
+        Nothing -> emptyHist
+   in TestStats
+        { tsFoundTestFiles = foundCount,
+          tsLoadedTests = loadedCount,
+          tsSelectedTests = selectedCount,
+          tsPassedTests = passedCount,
+          tsHistogram = histogram
+        }
+  where
+    emptyHist = Map.fromList [(rateToBin (fromIntegral (i :: Int) / 10), 0) | i <- [0 .. 9]]
 
 -- ---------------------------------------------------------------------------
 -- Histogram
@@ -98,9 +136,20 @@ computeStats foundCount loadedCount selectedCount mCategoryResults = undefined
 -- of categories in each bin is accumulated. All ten bins are always present in
 -- the result, even if their count is 0.
 --
--- FLP: Implement this function.
+
+-- | Sestaví histogram úspěšnosti kategorií.
+-- Začíná s emptyHist, pak přes Map.foldl
+-- pro každou kategorii spočítá rate = passed/total a inkrementuje příslušný bin
+-- přes Map.insertWith +
 computeHistogram :: Map String CategoryReport -> Map String Int
-computeHistogram categories = undefined
+computeHistogram categories = Map.foldl' updateBin emptyHist categories
+  where
+    emptyHist = Map.fromList [(rateToBin (fromIntegral (i :: Int) / 10), 0) | i <- [0 .. 9]]
+    updateBin acc cat =
+      let total = crTotalPoints cat
+          passed = crPassedPoints cat
+          rate = if total == 0 then 1.0 else fromIntegral passed / fromIntegral total
+       in Map.insertWith (+) (rateToBin rate) 1 acc
 
 -- | Map a pass rate in @[0, 1]@ to a histogram bin key.
 --

@@ -150,8 +150,15 @@ filterSpecParser =
       )
 
 -- | Assemble raw filter string lists into a 'FilterSpec'.
---
--- FLP: Implement this function (read the long comment above first).
 
--- buildFilterSpec :: ??? -> FilterSpec
--- buildFilterSpec ???
+
+-- | Převede seznamy řetězců z příkazové řádky na 'FilterSpec'.
+-- Mapuje --include a --exclude na ByAny, --ic/--ec na ByCategory, --it/--et na ByTag.
+-- Regulární výrazy nejsou podporovány (fsUseRegex = False).
+buildFilterSpec :: [String] -> [String] -> [String] -> [String] -> [String] -> [String] -> FilterSpec
+buildFilterSpec incNames excNames incCats incTags excCats excTags =
+  FilterSpec
+    { fsIncludes = map ByAny incNames ++ map ByCategory incCats ++ map ByTag incTags,
+      fsExcludes = map ByAny excNames ++ map ByCategory excCats ++ map ByTag excTags,
+      fsUseRegex = False
+    }

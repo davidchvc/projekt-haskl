@@ -26,6 +26,7 @@ import SOLTest.Types
       ),
     TestCaseType (..),
   )
+import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
 -- Intermediate header type
@@ -76,9 +77,16 @@ emptyHeader =
 -- If there is no empty line, all lines are treated as header lines and the
 -- body is empty.
 --
--- FLP: Implement this function.
+
+-- | Rozdělí obsah souboru na hlavičkové řádky a tělo.
+-- Použije lines, pak se uskutecni break na první prázdný řádek all isSpace.
+-- Tělo složí zpět přes unlines, přičemž prázdný oddělovač přeskočí drop 1.
 splitHeaderBody :: String -> ([String], String)
-splitHeaderBody content = undefined
+splitHeaderBody content =
+  let linesList = lines content
+      (hdrLines, restLines) = break (all isSpace) linesList
+      body = unlines (drop 1 restLines) -- přeskočíme prázdný řádek
+   in (hdrLines, body)
 
 -- ---------------------------------------------------------------------------
 -- Header line parsing
@@ -90,14 +98,39 @@ splitHeaderBody content = undefined
 -- a malformed value (e.g. a non-integer weight). Lines with unrecognised
 -- prefixes are silently ignored, as the spec does not prohibit extra lines.
 --
--- FLP: Implement the rules for all accepted headers.
+
+-- | Zpracuje jeden řádek hlavičky a aktualizuje ParsedHeader.
+-- Každá větev rozpozná prefix přes isPrefixOf, ořízne hodnotu trim . drop 4
+-- a zapíše ji do příslušného pole záznamu.
+-- Pro >>> a !C! a !I! navíc parsuje Int přes readMaybe — při neúspěchu vrací Left.
+-- Neznámé řádky jsou ignorovány přes otherwise.
 parseHeaderLine :: ParsedHeader -> String -> Either String ParsedHeader
 parseHeaderLine hdr line
   | "*** " `isPrefixOf` line =
       let val = trim (drop 4 line)
        in Right hdr {phDescription = Just val}
-  -- ???
-  | otherwise = Right hdr -- unknown or comment line: skip
+  | "+++ " `isPrefixOf` line =
+      let val = trim (drop 4 line)
+       in Right hdr {phCategory = Just val}
+  | "--- " `isPrefixOf` line =
+      let val = trim (drop 4 line)
+       in Right hdr {phTags = phTags hdr ++ [val]}
+  | ">>> " `isPrefixOf` line =
+      let valStr = trim (drop 4 line)
+       in case readMaybe valStr of
+            Just w -> Right hdr {phWeight = Just w}
+            Nothing -> Left $ "Invalid weight: " ++ valStr
+  | "!C! " `isPrefixOf` line =
+      let valStr = trim (drop 4 line)
+       in case readMaybe valStr of
+            Just code -> Right hdr {phParserCodes = phParserCodes hdr ++ [code]}
+            Nothing -> Left $ "Invalid parser exit code: " ++ valStr
+  | "!I! " `isPrefixOf` line =
+      let valStr = trim (drop 4 line)
+       in case readMaybe valStr of
+            Just code -> Right hdr {phInterpreterCodes = phInterpreterCodes hdr ++ [code]}
+            Nothing -> Left $ "Invalid interpreter exit code: " ++ valStr
+  | otherwise = Right hdr
 
 -- | Parse all header lines into a 'ParsedHeader'.
 --
@@ -188,9 +221,20 @@ parseTestFile tcf content = do
 -- is 'Nothing' (the parser must exit 0, which is implicit and not stored in the
 -- list); if @!C! 0@ was explicit, it is stored as @Just [0]@.
 --
--- FLP: Implement this function.
+
+-- | Sestaví dvojici parserCodes, interpCodes podle inferovaného TestCaseType.
+-- Pro ParseOnly bere pouze phParserCodes, pro ExecuteOnly pouze phInterpreterCodes.
+-- Pro Combined zachovává parser kódy jen pokud byly explicitně zadány,
+-- jinak vrací Nothing.
 buildExitCodes :: TestCaseType -> ParsedHeader -> (Maybe [Int], Maybe [Int])
-buildExitCodes = undefined
+buildExitCodes ParseOnly hdr =
+  (if null (phParserCodes hdr) then Nothing else Just (phParserCodes hdr), Nothing)
+buildExitCodes ExecuteOnly hdr =
+  (Nothing, if null (phInterpreterCodes hdr) then Nothing else Just (phInterpreterCodes hdr))
+buildExitCodes Combined hdr =
+  ( if null (phParserCodes hdr) then Nothing else Just (phParserCodes hdr),
+    Just (phInterpreterCodes hdr)
+  )
 
 -- ---------------------------------------------------------------------------
 -- Utilities
